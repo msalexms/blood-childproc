@@ -1,0 +1,202 @@
+/// The Windows side of `Child`: `CreateProcessW` in a job, with pipes in non-blocking mode.
+namespace childproc
+
+priv const ERROR_NO_DATA: u32 = 232
+priv const JOB_KILL_ON_CLOSE: u64 = 0x2000
+/// CREATE_NO_WINDOW, which keeps a console from flashing under a GUI program, CREATE_SUSPENDED and
+/// EXTENDED_STARTUPINFO_PRESENT.
+priv const SPAWN_FLAGS: u32 = 0x08080004
+
+priv fn ptr(addr: u64) -> Option<WinPtr> { .Some(WinPtr { addr }) }
+
+priv fn win_close(handle: u64) needs { ChildSys } {
+    if std.os.target() != .Windows || handle == 0 { return }
+    let _ = ChildSys.close_handle(handle)
+}
+
+/// What is open while a child is being started; 0 for what is not.
+priv struct WinStart {
+    in_read: u64 = 0
+    in_write: u64 = 0
+    out_read: u64 = 0
+    out_write: u64 = 0
+    err_read: u64 = 0
+    err_write: u64 = 0
+    job: u64 = 0
+    process: u64 = 0
+    thread: u64 = 0
+}
+
+priv fn win_spawn(program: str, args: [str], options: Options) -> Child needs { ChildSys } fails { ChildError } {
+    // Windows runs these with cmd.exe, which reads arguments in its own way: a quote in one of them
+    // could start another program.
+    if std.sys.win_is_batch_extension(program) {
+        fail ChildError { message: "cannot start $program: run cmd.exe with it, and `raw`" }
+    }
+    let s = WinStart {}
+    try { win_start(mut s, program, args, options)? } catch {
+        ChildError { message } => {
+            for handle in [s.thread, s.process, s.job, s.in_write, s.out_read, s.err_read, s.in_read, s.out_write, s.err_write] {
+                win_close(handle)
+            }
+            fail ChildError { message: "cannot start $program: $message" }
+        }
+    }
+    for handle in [s.thread, s.in_read, s.out_write, s.err_write] { win_close(handle) }
+    if !options.input {
+        win_close(s.in_write)
+        s.in_write = 0
+    }
+    Child { process: s.process, job: s.job, input: s.in_write, output: s.out_read, errors: s.err_read, code: .None, lost: false }
+}
+
+priv fn win_start(mut s: WinStart, program: str, args: [str], options: Options) needs { ChildSys } fails { ChildError } {
+    if std.os.target() != .Windows { return }
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    if options.raw != "" { cmd.raw_win_args = .Some(options.raw.clone()) }
+    let line = std.sys.utf8_to_utf16_nul(std.sys.win_command_line_for(cmd))
+    let app = std.sys.utf8_to_utf16_nul(program)
+    let folder = std.sys.utf8_to_utf16_nul(options.cwd)
+
+    win_check(ChildSys.create_pipe(mut s.in_read, mut s.in_write, .None, PIPE_SIZE))?
+    win_check(ChildSys.create_pipe(mut s.out_read, mut s.out_write, .None, PIPE_SIZE))?
+    if !options.join { win_check(ChildSys.create_pipe(mut s.err_read, mut s.err_write, .None, PIPE_SIZE))? }
+    // Of our ends only: each end of a pipe has its own mode.
+    for pipe in [s.in_write, s.out_read, s.err_read] {
+        let nowait: u32 = 1
+        if pipe != 0 { win_check(ChildSys.set_pipe_state(pipe, mut nowait, .None, .None))? }
+    }
+    let theirs: Vec<u64> = [s.in_read, s.out_write]
+    if !options.join { theirs.push(s.err_write) }
+    for handle in theirs { win_check(ChildSys.set_handle_information(handle, 1, 1))? }
+
+    s.job = ChildSys.create_job(.None, .None)
+    win_check(if s.job == 0 { 0 } else { 1 })?
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (144 bytes), with LimitFlags at 16.
+    let limits: [u64; 18] = [0u64; 18]
+    limits[2] = JOB_KILL_ON_CLOSE
+    win_check(ChildSys.set_job(s.job, 9, limits, 144))?
+
+    // The child inherits these handles and no others. Otherwise a child started at the same time by
+    // another thread would keep the pipes of this one open, and neither would see their end.
+    let heap = ChildSys.process_heap()
+    let size: u64 = 0
+    ChildSys.init_attributes(.None, 1, 0, mut size)
+    let memory = ChildSys.heap_alloc(heap, 8, size)
+    let list = match memory { .Some(p) => p.addr, .None => fail ChildError { message: "no memory" } }
+    let info = WinProcessInfo { h_process: 0, h_thread: 0, process_id: 0, thread_id: 0 }
+    let code: u32 = 0
+    if ChildSys.init_attributes(ptr(list), 1, 0, mut size) == 0 {
+        code = ChildSys.get_last_error()
+    } else {
+        // PROC_THREAD_ATTRIBUTE_HANDLE_LIST. Windows keeps the address of `theirs`, not a copy.
+        if ChildSys.update_attribute(ptr(list), 0, 0x20002, theirs.view_of(), theirs.len() * 8, .None, .None) == 0 {
+            code = ChildSys.get_last_error()
+        } else {
+            // STARTUPINFOEXW (112 bytes): cb, then dwFlags = STARTF_USESTDHANDLES, the three handles
+            // and the list.
+            let startup: [u64; 14] = [0u64; 14]
+            startup[0] = 112
+            startup[7] = 0x100u64 << 32
+            startup[10] = s.in_read
+            startup[11] = s.out_write
+            startup[12] = if options.join { s.out_write } else { s.err_write }
+            startup[13] = list
+            let cwd: Option<[u16]> = if options.cwd == "" { .None } else { .Some(folder.view_of()) }
+            if ChildSys.create_process_w(
+                .Some(app.view_of()), mut line, .None, .None, 1, SPAWN_FLAGS, .None, cwd, startup, mut info,
+            ) == 0 { code = ChildSys.get_last_error() }
+        }
+        ChildSys.delete_attributes(ptr(list))
+    }
+    ChildSys.heap_free(heap, 0, memory)
+    // Also a use of `theirs` after the call that reads it.
+    if code != 0 || theirs.len() == 0 { fail ChildError { message: win_text(code) } }
+    s.process = info.h_process
+    s.thread = info.h_thread
+    // Suspended until it is in the job, so that nothing it starts is out of it.
+    let ready = ChildSys.assign_to_job(s.job, s.process) != 0
+    if !ready || ChildSys.resume_thread(s.thread) == 0xFFFFFFFF {
+        code = ChildSys.get_last_error()
+        ChildSys.terminate_process(ptr(s.process), 1)
+        fail ChildError { message: win_text(code) }
+    }
+}
+
+/// Fails with the system's error when `result`, a BOOL, is 0.
+priv fn win_check(result: i32) needs { ChildSys } fails { ChildError } {
+    if std.os.target() != .Windows { return }
+    if result == 0 { fail ChildError { message: win_text(ChildSys.get_last_error()) } }
+}
+
+priv fn win_text(code: u32) -> str {
+    match code {
+        2 | 3 => "there is no such file",
+        5 => "access denied",
+        193 => "it is not a program for this system",
+        206 => "its arguments are too long",
+        267 => "there is no such folder to start in",
+        740 => "it needs an administrator",
+        _ => "Windows error $code",
+    }
+}
+
+priv fn win_read(pipe: u64, mut into: std.bytes.Bytes) -> Read needs { ChildSys } {
+    if std.os.target() != .Windows { return .End }
+    let before = into.len()
+    into.resize(before + READ_MAX, 0)
+    let got: Option<WinU32Out> = .Some(WinU32Out { value: 0 })
+    let ok = ChildSys.read_file(ptr(pipe), mut into.slice_mut(before, before + READ_MAX), READ_MAX.to_u32(), mut got, .None) != 0
+    let code = if ok { 0u32 } else { ChildSys.get_last_error() }
+    let n: u64 = match got { .Some(v) => v.value.to_u64(), .None => 0 }
+    into.truncate(before + if ok { n } else { 0 })
+    // A program that writes 0 bytes is seen as a read of 0 bytes, which isn't the end here.
+    if ok { return if n > 0 { .Got(n) } else { .Nothing } }
+    if code == ERROR_NO_DATA { .Nothing } else { .End }
+}
+
+priv fn win_write(pipe: u64, bytes: [u8]) -> u64 needs { ChildSys } fails { ChildError } {
+    if std.os.target() != .Windows { return 0 }
+    let done: u64 = 0
+    let size = std.num.min(bytes.len(), PIPE_SIZE.to_u64())
+    // Windows may take nothing of a piece that doesn't fit whole, so smaller ones are tried.
+    while size > 0 && done < bytes.len() {
+        size = std.num.min(size, bytes.len() - done)
+        let n: Option<WinU32Out> = .Some(WinU32Out { value: 0 })
+        let overlapped: Option<[u64]> = .None
+        if ChildSys.write_file(ptr(pipe), bytes[done..done + size], size.to_u32(), mut n, mut overlapped) == 0 {
+            let code = ChildSys.get_last_error()
+            if done > 0 { break }
+            fail ChildError { message: "the child doesn't read its input any more (Windows error $code)" }
+        }
+        let took: u64 = match n { .Some(v) => v.value.to_u64(), .None => 0 }
+        done += took
+        if took < size { size /= 2 }
+    }
+    done
+}
+
+priv fn win_look(mut c: Child) needs { ChildSys } {
+    if std.os.target() != .Windows { return }
+    // The code alone doesn't tell: 259 is "still running", and also a code that a program may give.
+    if ChildSys.wait_for_single_object(c.process, 0) != 0 { return }
+    let code: u32 = 0
+    ChildSys.exit_code_process(c.process, mut code)
+    let wide = code.to_i64()
+    c.code = .Some((if wide > 0x7FFFFFFF { wide - 0x100000000 } else { wide }).to_i32())
+}
+
+priv fn win_kill(job: u64) needs { ChildSys } {
+    if std.os.target() != .Windows { return }
+    let _ = ChildSys.terminate_job(job, KILLED.to_u32())
+}
+
+priv fn win_end(process: u64, job: u64) needs { ChildSys } {
+    if std.os.target() != .Windows { return }
+    win_kill(job)
+    // It goes on ending for a moment after the call, with its folder and files still in use.
+    ChildSys.wait_for_single_object(process, CLOSE_MS)
+    win_close(process)
+    win_close(job)
+}

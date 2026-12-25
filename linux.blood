@@ -1,0 +1,244 @@
+/// The Linux side of `Child`: `posix_spawn` in a process group of its own, with non-blocking pipes.
+namespace childproc
+
+priv const O_CLOEXEC: i32 = 0x80000
+priv const O_NONBLOCK: i32 = 0x800
+priv const F_SETFL: i32 = 4
+priv const F_DUPFD_CLOEXEC: i32 = 1030
+priv const F_SETPIPE_SZ: i32 = 1031
+priv const SIGKILL: i32 = 9
+priv const WNOHANG: i32 = 1
+priv const WEXITED: i32 = 4
+priv const WNOWAIT: i32 = 0x1000000
+/// `SIGPIPE` (13) in the first word of a `sigset_t`.
+priv const SIGPIPE_BIT: u64 = 0x1000
+
+/// The read and write ends of a new pipe, both close-on-exec from the start, so no other child of
+/// this program gets them. They are never 0, 1 or 2, which the child's own ends are put on.
+priv fn linux_pipe() -> (i32, i32) needs { ChildSys } fails { std.os.Errno } {
+    if std.os.target() != .Linux { fail std.os.Errno { code: std.os.ENOSYS } }
+    let ends: [i32; 2] = [-1i32; 2]
+    ChildSys.pipe2(mut ends, O_CLOEXEC)?
+    for i in 0..2u64 {
+        if ends[i] < 3 {
+            let moved = try { ChildSys.fcntl(ends[i], F_DUPFD_CLOEXEC, 3)? } catch {
+                e => {
+                    linux_close(ends[0])
+                    linux_close(ends[1])
+                    fail e
+                }
+            }
+            linux_close(ends[i])
+            ends[i] = moved
+        }
+    }
+    // The system may refuse the size, and then it holds 64 KB.
+    let _ = try { ChildSys.fcntl(ends[1], F_SETPIPE_SZ, PIPE_SIZE.to_i32())? } catch { _ => 0 }
+    (ends[0], ends[1])
+}
+
+/// Not repeated after `EINTR`: Linux has closed the descriptor anyway.
+priv fn linux_close(fd: i32) needs { ChildSys } {
+    if std.os.target() != .Linux { return }
+    let _ = try { ChildSys.close_fd(fd)? } catch { _ => 0 }
+}
+
+priv fn linux_spawn(program: str, args: [str], options: Options) -> Child needs { ChildSys } fails { ChildError } {
+    if std.os.target() != .Linux { fail ChildError { message: "not Linux" } }
+    // C wants a list of addresses, which ends in a zero: the texts go one after the other in
+    // `texts`, each with its zero byte, and the first is also the path. The search for the first zero
+    // is how to know where C sees them.
+    let texts = std.bytes.Bytes.new()
+    let starts: Vec<u64> = [0]
+    texts.push_str(program)
+    texts.push_byte(0)
+    for a in args {
+        starts.push(texts.len())
+        texts.push_str(a)
+        texts.push_byte(0)
+    }
+    let base = ChildSys.strchr(texts.view_of(), 0) - program.len()
+    let argv: Vec<u64> = [base + start for start in starts]
+    argv.push(0)
+    let folder = std.bytes.Bytes.new()
+    folder.push_str(options.cwd)
+    folder.push_byte(0)
+
+    // The child gets this program's environment. `std.sys.Env` can't be asked for it without
+    // changing what every caller of `spawn` needs, so it is C's own `environ`, as it is now.
+    let environ: [u64; 1] = [0u64; 1]
+    let at = ChildSys.dlsym(0, c"environ")
+    if at == 0 { fail ChildError { message: "cannot start $program: no environment to give it" } }
+    ChildSys.bcopy(at, mut environ, 8)
+
+    // In pairs: stdin, stdout and, if it goes apart, stderr. Only our ends don't wait: the two of a
+    // pipe have their own flags.
+    let fds: Vec<i32> = []
+    try {
+        for i in 0..(if options.join { 2u64 } else { 3 }) {
+            let (read, write) = linux_pipe()?
+            fds.push(read)
+            fds.push(write)
+            ChildSys.fcntl(if i == 0 { write } else { read }, F_SETFL, O_NONBLOCK)?
+        }
+    } catch {
+        e => {
+            for fd in fds { linux_close(fd) }
+            fail ChildError { message: "cannot start $program: ${e.message()}" }
+        }
+    }
+
+    // The child gets its ends as 0, 1 and 2, and the rest close by themselves on exec.
+    let actions: [u64; 12] = [0u64; 12]
+    let attrs: [u64; 48] = [0u64; 48]
+    let code = ChildSys.actions_init(mut actions)
+    let pid: i32 = 0
+    if code == 0 {
+        code = ChildSys.attrs_init(mut attrs)
+        if code == 0 {
+            // A group of its own (SETPGROUP, 2), for `kill`. Signals this program ignores or blocks
+            // are its own matter: SIGPIPE as in any new process (SETSIGDEF, 4) and no signal blocked
+            // (SETSIGMASK, 8).
+            let none: [u64; 16] = [0u64; 16]
+            let pipe: [u64; 16] = [0u64; 16]
+            pipe[0] = SIGPIPE_BIT
+            for step in [
+                ChildSys.attrs_flags(mut attrs, 14),
+                ChildSys.attrs_sigmask(mut attrs, none),
+                ChildSys.attrs_sigdefault(mut attrs, pipe),
+                ChildSys.actions_dup2(mut actions, fds[0], 0),
+                ChildSys.actions_dup2(mut actions, fds[3], 1),
+                ChildSys.actions_dup2(mut actions, if options.join { fds[3] } else { fds[5] }, 2),
+                if options.cwd == "" { 0 } else { ChildSys.actions_chdir(mut actions, folder.view_of()) },
+            ] {
+                if code == 0 { code = step }
+            }
+            // It also answers why the program could not be run, and leaves no process then.
+            if code == 0 { code = ChildSys.posix_spawn(mut pid, texts.view_of(), actions, attrs, argv.view_of(), environ[0]) }
+            ChildSys.attrs_destroy(mut attrs)
+        }
+        ChildSys.actions_destroy(mut actions)
+    }
+    linux_close(fds[0])
+    linux_close(fds[3])
+    if !options.join { linux_close(fds[5]) }
+    if code != 0 {
+        linux_close(fds[1])
+        linux_close(fds[2])
+        if !options.join { linux_close(fds[4]) }
+        // The system doesn't say whether it was the program or the folder.
+        let place = if options.cwd == "" { "" } else { " in ${options.cwd}" }
+        fail ChildError { message: "cannot start $program$place: ${std.os.Errno { code }.message()}" }
+    }
+    if !options.input { linux_close(fds[1]) }
+    Child {
+        process: pid.to_u64(),
+        job: 0,
+        input: if options.input { fds[1].to_u64() } else { 0 },
+        output: fds[2].to_u64(),
+        errors: if options.join { 0 } else { fds[4].to_u64() },
+        code: .None,
+        lost: false,
+    }
+}
+
+priv fn linux_read(pipe: u64, mut into: std.bytes.Bytes) -> Read needs { ChildSys } {
+    if std.os.target() != .Linux { return .End }
+    let before = into.len()
+    into.resize(before + READ_MAX, 0)
+    let n: i64 = 0
+    let waiting = false
+    while true {
+        try {
+            n = ChildSys.read_fd(pipe.to_i32(), mut into.slice_mut(before, before + READ_MAX))?
+            break
+        } catch {
+            e => if e.code != std.os.EINTR {
+                waiting = e.code == std.os.EAGAIN
+                break
+            },
+        }
+    }
+    into.truncate(before + n.to_u64())
+    if n > 0 { .Got(n.to_u64()) } else if waiting { .Nothing } else { .End }
+}
+
+/// A pipe nobody reads raises `SIGPIPE`, which ends a program that doesn't expect it. How this program
+/// treats signals is not ours to change, so the signal is blocked only in this thread and only during
+/// the call, and the one that the call raised is taken away.
+priv fn linux_write(pipe: u64, bytes: [u8]) -> u64 needs { ChildSys } fails { ChildError } {
+    if std.os.target() != .Linux { return 0 }
+    let set: [u64; 16] = [0u64; 16]
+    set[0] = SIGPIPE_BIT
+    let before: [u64; 16] = [0u64; 16]
+    ChildSys.thread_sigmask(0, set, mut before) // SIG_BLOCK
+    // One that was already waiting belongs to the program.
+    let waiting: [u64; 16] = [0u64; 16]
+    ChildSys.sigpending(mut waiting)
+    let wrong: i32 = 0
+    let done: u64 = 0
+    while done < bytes.len() {
+        try { done += ChildSys.write_fd(pipe.to_i32(), bytes[done..bytes.len()])?.to_u64() } catch {
+            e => if e.code != std.os.EINTR {
+                wrong = e.code
+                break
+            },
+        }
+    }
+    if wrong == std.os.EPIPE && waiting[0] & SIGPIPE_BIT == 0 {
+        let at_once: [u64; 2] = [0u64; 2]
+        ChildSys.sigtimedwait(set, 0, at_once)
+    }
+    ChildSys.thread_sigmask(2, before, mut waiting) // SIG_SETMASK
+    if done == 0 && wrong != 0 && wrong != std.os.EAGAIN {
+        fail ChildError { message: "the child doesn't read its input any more (${std.os.Errno { code: wrong }.message()})" }
+    }
+    done
+}
+
+/// Learns how the child ended without collecting it: until `close` collects it, its pid, which is
+/// also the name of its group, can't be given to another process, and `kill` is safe.
+priv fn linux_look(mut c: Child) needs { ChildSys } {
+    if std.os.target() != .Linux || c.lost || !(c.code is .None) { return }
+    // siginfo_t (128 bytes): si_code is its third word, si_pid the fifth and si_status the seventh.
+    let info: [i32; 32] = [0i32; 32]
+    while true {
+        try {
+            ChildSys.waitid(1, c.process.to_i32(), mut info, WEXITED | WNOHANG | WNOWAIT)? // P_PID
+            break
+        } catch {
+            e => if e.code != std.os.EINTR {
+                // There is no such child any more.
+                c.lost = true
+                c.code = .Some(-1)
+                return
+            },
+        }
+    }
+    if info[4] == 0 { return }
+    c.code = .Some(if info[2] == 1 { info[6] } else { 128 + info[6] }) // CLD_EXITED
+}
+
+priv fn linux_kill(mut c: Child) needs { ChildSys } {
+    if std.os.target() != .Linux { return }
+    linux_look(mut c)
+    if !c.lost { let _ = ChildSys.kill(-c.process.to_i32(), SIGKILL) }
+}
+
+/// Kills the group and collects the child.
+priv fn linux_end(mut c: Child) needs { ChildSys } {
+    if std.os.target() != .Linux { return }
+    linux_kill(mut c)
+    if c.lost { return }
+    let status: i32 = 0
+    // Only a child stuck in the system, as on a network disk that doesn't answer, takes longer than
+    // the first naps.
+    for _ in 0..CLOSE_MS {
+        let gone = try { ChildSys.waitpid(c.process.to_i32(), mut status, WNOHANG)? != 0 } catch {
+            e => e.code != std.os.EINTR,
+        }
+        if gone { return }
+        let none: [u64; 1] = [0u64; 1]
+        let _ = try { ChildSys.poll(mut none, 0, 1)? } catch { _ => 0 }
+    }
+}

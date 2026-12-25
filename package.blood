@@ -1,0 +1,57 @@
+/// Child processes with pipes that never make the caller wait, on Windows and Linux.
+Package {
+    name: "childproc"
+    version: "0.1.0"
+    src: "."
+    ffi: Ffi {
+        symbols: [
+            "CreatePipe",
+            "SetHandleInformation",
+            "SetNamedPipeHandleState",
+            "GetProcessHeap",
+            "HeapAlloc",
+            "HeapFree",
+            "InitializeProcThreadAttributeList",
+            "UpdateProcThreadAttribute",
+            "DeleteProcThreadAttributeList",
+            "CreateProcessW",
+            "CreateJobObjectW",
+            "SetInformationJobObject",
+            "AssignProcessToJobObject",
+            "TerminateJobObject",
+            "ResumeThread",
+            "ReadFile",
+            "WriteFile",
+            "CloseHandle",
+            "TerminateProcess",
+            "WaitForSingleObject",
+            "GetExitCodeProcess",
+            "GetLastError",
+            "pipe2",
+            "fcntl",
+            "close",
+            "read",
+            "write",
+            "poll",
+            "waitid",
+            "waitpid",
+            "kill",
+            "pthread_sigmask",
+            "sigpending",
+            "sigtimedwait",
+            "dlsym",
+            "bcopy",
+            "strchr",
+            "posix_spawn",
+            "posix_spawn_file_actions_init",
+            "posix_spawn_file_actions_adddup2",
+            "posix_spawn_file_actions_addchdir_np",
+            "posix_spawn_file_actions_destroy",
+            "posix_spawnattr_init",
+            "posix_spawnattr_setflags",
+            "posix_spawnattr_setsigmask",
+            "posix_spawnattr_setsigdefault",
+            "posix_spawnattr_destroy",
+        ]
+    }
+}

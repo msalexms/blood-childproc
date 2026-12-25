@@ -1,0 +1,410 @@
+/// `Child` against programs that any Windows or Linux has.
+namespace childproc
+
+priv fn on_windows() -> bool { std.os.target() == .Windows }
+
+priv fn system32(name: str) -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+    "$root\\System32\\$name"
+}
+
+/// Runs `linux` in `/bin/sh` or `windows` in `cmd.exe`.
+priv fn shell(linux: str, windows: str, move options: Options) -> Child needs { ChildSys, std.sys.Env } fails { ChildError } {
+    options.raw = "/D /S /C \"$windows\""
+    let program = if on_windows() { system32("cmd.exe") } else { "/bin/sh" }
+    Child.spawn(program, ["-c", linux.clone()], options)?
+}
+
+priv fn powershell(script: str, rest: [str]) -> Child needs { ChildSys, std.sys.Env } fails { ChildError } {
+    let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-Command", script.clone()]
+    for r in rest { args.push(r.clone()) }
+    Child.spawn(system32("WindowsPowerShell\\v1.0\\powershell.exe"), args.view_of(), Options {})?
+}
+
+/// A child that gives back its input, byte by byte.
+priv fn echo() -> Child needs { ChildSys, std.sys.Env } fails { ChildError } {
+    if on_windows() {
+        powershell("[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())", [])?
+    } else {
+        Child.spawn("/bin/cat", [], Options {})?
+    }
+}
+
+priv fn nap() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(1)) }
+
+priv fn ms_since(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1000000 }
+
+/// Reads stdout to its end, 20 seconds at most.
+priv fn all_of(mut c: Child) -> str needs { ChildSys, std.sys.Clock } {
+    let into = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    while true {
+        match c.read(mut into) {
+            .End => break,
+            .Nothing => nap(),
+            .Got(_) => {}
+        }
+        if ms_since(start) > 20000 { return "no end after 20 seconds" }
+    }
+    std.text.from_utf8_lossy(into.view_of()).clone()
+}
+
+priv fn errors_of(mut c: Child) -> str needs { ChildSys, std.sys.Clock } {
+    let into = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    while true {
+        match c.read_errors(mut into) {
+            .End => break,
+            .Nothing => nap(),
+            .Got(_) => {}
+        }
+        if ms_since(start) > 20000 { return "no end after 20 seconds" }
+    }
+    std.text.from_utf8_lossy(into.view_of()).clone()
+}
+
+/// The exit code, or -99 after 20 seconds.
+priv fn code_of(mut c: Child) -> i32 needs { ChildSys, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    while ms_since(start) < 20000 {
+        if c.exit_code() is .Some(code) { return code }
+        nap()
+    }
+    -99
+}
+
+priv fn why_not(program: str, args: [str], options: Options) -> str needs { ChildSys } {
+    try {
+        Child.spawn(program, args, options)?.close()
+        ""
+    } catch { ChildError { message } => message.clone() }
+}
+
+priv fn why_not_written(mut c: Child) -> str needs { ChildSys } {
+    try {
+        c.write(std.bytes.of_str("hello"))?
+        ""
+    } catch { ChildError { message } => message.clone() }
+}
+
+test "a large output arrives whole" {
+    provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let c = if on_windows() {
+            powershell("[Console]::Out.Write('x' * 1000000)", [])?
+        } else {
+            Child.spawn("/bin/sh", ["-c", "head -c 1000000 /dev/zero | tr '\\0' x"], Options {})?
+        }
+        let text = all_of(mut c)
+        assert text.len() == 1000000
+        assert text.starts_with("xxx") && text.ends_with("xxx")
+        assert code_of(mut c) == 0
+        c.close()
+    }
+}
+
+test "more input than the pipes hold goes in pieces and comes back the same" {
+    provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let data = std.bytes.Bytes.new()
+        for i in 0..2000000u64 { data.push_byte((i % 251).to_u8()) }
+        let c = echo()?
+        let back = std.bytes.Bytes.new()
+        let sent: u64 = 0
+        let full: u64 = 0
+        let ended = false
+        let start = std.sys.Clock.now()
+        while !ended && ms_since(start) < 20000 {
+            if sent < data.len() {
+                let n = c.write(data.view_range(sent, data.len()))?
+                // It took a part of what was left: it didn't wait for the child.
+                if sent + n < data.len() { full += 1 }
+                sent += n
+                if sent == data.len() { c.end_input() }
+            }
+            match c.read(mut back) {
+                .Got(n) => assert n > 0 && n <= 65536,
+                .Nothing => nap(),
+                .End => ended = true
+            }
+        }
+        assert ended && full > 0
+        assert std.bytes.eq(back.view_of(), data.view_of())
+        assert code_of(mut c) == 0
+        c.close()
+    }
+}
+
+test "a full pipe takes nothing more, and at once" {
+    provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+        // It never reads.
+        let c = shell("sleep 30", "ping -n 30 127.0.0.1 >nul", Options {})?
+        let data = std.bytes.Bytes.new()
+        data.resize(1000000, 'a')
+        let start = std.sys.Clock.now()
+        let sent = c.write(data.view_of())?
+        assert sent >= 65536 && sent < 1000000
+        for _ in 0..20u64 { assert c.write(data.view_of())? == 0 }
+        assert c.write([])? == 0
+        assert ms_since(start) < 1000
+        assert c.exit_code() is .None
+        c.close()
+        assert ms_since(start) < 3000
+    }
+}
+
+test "without input, or after end_input, the child reads the end" {
+    provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let c = shell("cat; echo end", "findstr x & echo end", Options { input: false })?
+        assert all_of(mut c).trim() == "end"
+        assert why_not_written(mut c) == "the input of the child is closed"
+        c.close()
+
+        let other = shell("cat; echo end", "findstr x & echo end", Options {})?
+        assert other.write(std.bytes.of_str("a x\n"))? == 4
+        other.end_input()
+        other.end_input()
+        assert all_of(mut other).replace("\r", "").trim() == "a x\nend"
+        assert why_not_written(mut other) == "the input of the child is closed"
+        assert code_of(mut other) == 0
+        other.close()
+    }
+}
+
+test "the exit code is known after the end, and stays" {
+    provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+        for code in [0i32, 3, 255] {
+            let c = shell("exit $code", "exit $code", Options {})?
+            assert code_of(mut c) == code
+            assert c.exit_code() is .Some(again) && again == code
+            // Ending what has ended changes nothing.
+            c.kill()
+            assert c.exit_code() is .Some(last) && last == code
+            c.close()
+        }
+        // 259 is what Windows says of a process that still runs.
+        if on_windows() {
+            for code in [259i32, -1073741819] {
+                let c = shell("", "exit $code", Options {})?
+                assert code_of(mut c) == code
+                c.close()
+            }
+        } else {
+            let c = shell("kill -TERM $$$$", "", Options {})?
+            assert code_of(mut c) == 143
+            c.close()
+        }
+    }
+}
+
+test "it starts in the folder it is told" {
+    provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let folder = if on_windows() { system32("drivers") } else { "/usr/bin" }
+        let c = shell("pwd -P", "cd", Options { cwd: folder.clone() })?
+        assert std.text.eq_ignore_ascii_case(all_of(mut c).trim(), folder)
+        c.close()
+    }
+}
+
+test "stderr goes with stdout in order, or apart" {
+    provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let linux = "echo one; echo two >&2; echo three"
+        let windows = "echo one&echo two>&2&echo three"
+        let c = shell(linux, windows, Options {})?
+        assert all_of(mut c).replace("\r", "") == "one\ntwo\nthree\n"
+        assert errors_of(mut c) == ""
+        c.close()
+
+        let apart = shell(linux, windows, Options { join: false })?
+        assert all_of(mut apart).replace("\r", "") == "one\nthree\n"
+        assert errors_of(mut apart).replace("\r", "") == "two\n"
+        apart.close()
+    }
+}
+
+test "arguments and environment arrive as they are" {
+    provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let given: [str] = ["a b", "", "say \"hi\"", "end\\", "c:\\a b\\", "ñandú 日本 🩸", "%PATH% $$x *"]
+        let c = if on_windows() {
+            // PowerShell takes what goes after its script as more script, here a comment; what
+            // arrived is in the arguments of the process.
+            let script = "$$u = [Text.Encoding]::UTF8.GetBytes((([Environment]::GetCommandLineArgs() | Select-Object -Skip 5) -join '|') + '|' + [bool]$$env:SystemRoot); [Console]::OpenStandardOutput().Write($$u, 0, $$u.Length) #"
+            powershell(script, given)?
+        } else {
+            let args: Vec<str> = ["-c", "first=1; for a in \"$$@\"; do printf '%s|' \"$$a\"; done; test -n \"$$PATH\" && printf True", "sh"]
+            for g in given { args.push(g.clone()) }
+            Child.spawn("/bin/sh", args.view_of(), Options {})?
+        }
+        let want = ""
+        for g in given {
+            want.push(g)
+            want.push("|")
+        }
+        want.push("True")
+        let said = all_of(mut c)
+        assert said == want
+        c.close()
+    }
+}
+
+test "raw reaches cmd.exe exactly as given" {
+    if on_windows() {
+        provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+            let c = shell("", "echo \"a  b\" & if \"x y\"==\"x y\" echo \\\"same\\\"", Options {})?
+            assert all_of(mut c).replace("\r", "") == "\"a  b\" \n\\\"same\\\"\n"
+            c.close()
+        }
+    }
+}
+
+test "what can't start says why" {
+    provide { ChildSys, std.sys.SystemEnv } {
+        assert why_not("cat", [], Options {}) == "cannot start cat: it is not a full path"
+        if on_windows() {
+            let none = "C:\\no such\\program.exe"
+            assert why_not(none, [], Options {}) == "cannot start $none: there is no such file"
+            let cmd = system32("cmd.exe")
+            assert why_not(cmd, [], Options { cwd: "C:\\no such" }) == "cannot start $cmd: there is no such folder to start in"
+            assert why_not("C:\\x.BAT", ["\"&calc"], Options {}).ends_with("run cmd.exe with it, and `raw`")
+            assert why_not(cmd, ["a\0b"], Options {}).ends_with("a zero byte in its arguments")
+        } else {
+            assert why_not("/no such/program", [], Options {}) == "cannot start /no such/program: No such file or directory"
+            assert why_not("/etc", [], Options { join: false }) == "cannot start /etc: Permission denied"
+            assert why_not("/bin/cat", [], Options { cwd: "/no such" }) == "cannot start /bin/cat in /no such: No such file or directory"
+            assert why_not("/bin/cat", ["a\0b"], Options {}).ends_with("a zero byte in its arguments")
+        }
+    }
+}
+
+test "writing to a dead child is an error, not the end of this program" {
+    provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let c = shell("exit 0", "exit 0", Options {})?
+        assert code_of(mut c) == 0
+        for _ in 0..3u64 { assert why_not_written(mut c).starts_with("the child doesn't read its input any more") }
+        c.close()
+    }
+}
+
+/// What it starts keeps the pipe after the child has ended, so the pipe tells whether that is gone.
+priv fn leaves_one_behind() -> Child needs { ChildSys, std.sys.Env } fails { ChildError } {
+    shell("sleep 30 & echo started", "echo started& start /b ping -n 30 127.0.0.1", Options {})?
+}
+
+test "what the child leaves running keeps the pipe open until kill ends it" {
+    provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let c = leaves_one_behind()?
+        assert code_of(mut c) == 0
+        let into = std.bytes.Bytes.new()
+        let start = std.sys.Clock.now()
+        while ms_since(start) < 300 {
+            assert !(c.read(mut into) is .End)
+            nap()
+        }
+        assert std.text.from_utf8_lossy(into.view_of()).starts_with("started")
+        c.kill()
+        start = std.sys.Clock.now()
+        assert !all_of(mut c).starts_with("no end")
+        assert ms_since(start) < 2000
+        assert c.exit_code() is .Some(code) && code == 0
+        c.close()
+    }
+}
+
+test "kill ends a child and the one it waits for" {
+    provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let c = shell("echo started; sleep 30; echo no", "echo started& ping -n 30 127.0.0.1 >nul& echo no", Options {})?
+        let into = std.bytes.Bytes.new()
+        while c.read(mut into) is .Nothing { nap() }
+        assert c.exit_code() is .None
+        c.kill()
+        c.kill()
+        assert code_of(mut c) == 137
+        assert !all_of(mut c).contains("no")
+        c.close()
+    }
+}
+
+test "close leaves nothing of a child that runs, nor of what it started" {
+    provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemFs } {
+        let c = shell("sleep 30 & sleep 30", "start /b ping -n 30 127.0.0.1 & ping -n 30 127.0.0.1", Options {})?
+        let process = c.process
+        // Kept from `close`, to see the end of the pipe afterwards.
+        let output = c.output
+        c.output = 0
+        let start = std.sys.Clock.now()
+        c.close()
+        assert ms_since(start) < 1000
+        let into = std.bytes.Bytes.new()
+        while !(read_pipe(output, mut into) is .End) && ms_since(start) < 5000 { nap() }
+        assert read_pipe(output, mut into) is .End
+        close_pipe(mut output)
+        // Collected, so not even a zombie is left.
+        if !on_windows() { assert !std.sys.Fs.exists("/proc/$process")? }
+    }
+}
+
+test "two children at once don't hold each other's pipes" {
+    provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let first = echo()?
+        let second = echo()?
+        assert first.write(std.bytes.of_str("one"))? == 3
+        assert second.write(std.bytes.of_str("two"))? == 3
+        // With a copy of its stdin in `second`, `first` would never see the end.
+        first.end_input()
+        assert all_of(mut first) == "one"
+        assert code_of(mut first) == 0
+        assert second.exit_code() is .None
+        second.end_input()
+        assert all_of(mut second) == "two"
+        first.close()
+        second.close()
+    }
+}
+
+/// How many files this process has open; only Linux.
+priv fn open_files() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list("/proc/self/fd")?.len()
+}
+
+test "nothing stays open on any path" {
+    if !on_windows() {
+        provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemFs } {
+            let before = open_files()?
+            for join in [true, false] {
+                for input in [true, false] {
+                    let c = shell("exit 0", "", Options { join, input })?
+                    c.close()
+                    let read = shell("exit 0", "", Options { join, input })?
+                    all_of(mut read)
+                    errors_of(mut read)
+                    read.end_input()
+                    read.close()
+                    why_not("/no such/program", [], Options { join, input })
+                }
+            }
+            assert open_files()? == before
+        }
+    }
+}
+
+test "a program that writes nothing at all to its pipe hasn't ended it" {
+    if on_windows() {
+        provide { ChildSys } {
+            let read: u64 = 0
+            let write: u64 = 0
+            if std.os.target() == .Windows {
+                ChildSys.create_pipe(mut read, mut write, .None, 0)
+                let nowait: u32 = 1
+                ChildSys.set_pipe_state(read, mut nowait, .None, .None)
+                let none: Option<[u64]> = .None
+                let n: Option<WinU32Out> = .Some(WinU32Out { value: 0 })
+                ChildSys.write_file(ptr(write), [], 0, mut n, mut none)
+            }
+            let into = std.bytes.Bytes.new()
+            assert read_pipe(read, mut into) is .Nothing
+            assert read_pipe(read, mut into) is .Nothing
+            close_pipe(mut write)
+            assert read_pipe(read, mut into) is .End
+            close_pipe(mut read)
+            assert into.len() == 0
+        }
+    }
+}

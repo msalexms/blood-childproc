@@ -1,0 +1,159 @@
+/// Child processes with pipes that never make the caller wait, for programs with a single loop.
+namespace childproc
+
+/// How to start a child.
+pub struct Options {
+    /// The folder it starts in; "" is the one of this program.
+    pub cwd: str = ""
+    /// Whether it gets a pipe for `write`. Without one it reads the end of its input at once.
+    pub input: bool = true
+    /// Whether its stderr goes in the same pipe as its stdout, in the order it was written.
+    pub join: bool = true
+    /// Only for Windows, where a program gets one text and splits it as it likes: what goes after
+    /// the program's name, exactly as given and in place of `args`. `cmd.exe` needs it, as in
+    /// `/D /S /C "dir "C:\Program Files""`. Linux takes no notice of it and uses `args`.
+    pub raw: str = ""
+}
+
+/// Why something could not be done, in words.
+pub struct ChildError {
+    pub message: str
+}
+
+/// What a read found.
+@derive(std.Eq, std.Show, Copy)
+pub enum Read {
+    /// This many bytes were added, never 0.
+    Got(u64)
+    /// Nothing yet; more may come.
+    Nothing
+    /// Nobody can write there any more, and everything has been read.
+    End
+}
+
+/// A child process and our ends of its pipes. Call `close` once when done, also when the child has
+/// ended. It has one owner: a `.clone()` would be a second name for the same handles, and wrong as
+/// soon as either changes.
+pub struct Child {
+    /// A handle on Windows, a pid on Linux.
+    priv process: u64
+    /// Windows only: the job that holds the child and all that it starts.
+    priv job: u64
+    /// Our ends of the pipes; 0 once closed. On Linux 0 is never one of them.
+    priv input: u64
+    priv output: u64
+    priv errors: u64
+    /// How it ended, once known.
+    priv code: Option<i32>
+    /// Linux only: something else in this program collected the child, so its pid may be of
+    /// another process by now.
+    priv lost: bool
+}
+
+/// The exit code of a child ended by `kill`, on both systems: what a shell says of SIGKILL.
+priv const KILLED: i32 = 137
+/// What one `read` takes at most.
+priv const READ_MAX: u64 = 65536
+/// What the pipes hold. The system may give another size.
+priv const PIPE_SIZE: u32 = 262144
+/// How long `close` waits at most for the system to end what it has been told to end.
+priv const CLOSE_MS: u32 = 1000
+
+/// Starts `program`, a full path, with `args`. There is no shell and no search in `PATH`. The child
+/// has the environment of this program and, on Windows, no console window.
+pub fn Child.spawn(program: str, args: [str], options: Options) -> Child needs { ChildSys } fails { ChildError } {
+    if !is_full_path(program) { fail ChildError { message: "cannot start $program: it is not a full path" } }
+    if has_zero(program) || has_zero(options.cwd) || has_zero(options.raw) {
+        fail ChildError { message: "cannot start $program: a zero byte in its name, folder or arguments" }
+    }
+    for a in args {
+        if has_zero(a) { fail ChildError { message: "cannot start $program: a zero byte in its arguments" } }
+    }
+    if std.os.target() == .Windows { return win_spawn(program, args, options)? }
+    if std.os.target() == .Linux { return linux_spawn(program, args, options)? }
+    fail ChildError { message: "childproc is only for Windows and Linux" }
+}
+
+/// Adds to `into` what the child has written and is still unread, 64 KB at most. Never waits.
+///
+/// `End` comes when all who have the pipe are gone, and what the child started has it too. If the
+/// child ended and left something running, this says `Nothing` while `exit_code` already has the
+/// code. To have all that the child itself wrote without waiting for the others, ask `exit_code`
+/// first and then read until something other than `Got`.
+pub fn Child.read(mut c: Child, mut into: std.bytes.Bytes) -> Read needs { ChildSys } {
+    let found = read_pipe(c.output, mut into)
+    if found is .End { close_pipe(mut c.output) }
+    found
+}
+
+/// Like `read`, for stderr. With `join` it is always at its end.
+pub fn Child.read_errors(mut c: Child, mut into: std.bytes.Bytes) -> Read needs { ChildSys } {
+    let found = read_pipe(c.errors, mut into)
+    if found is .End { close_pipe(mut c.errors) }
+    found
+}
+
+/// Gives the child what fits now of `bytes` and says how much that was, 0 when the pipe is full.
+/// Never waits: send the rest later, and read in between, because a child whose output nobody reads
+/// stops reading too. Fails when nobody can read it any more.
+pub fn Child.write(mut c: Child, bytes: [u8]) -> u64 needs { ChildSys } fails { ChildError } {
+    if c.input == 0 { fail ChildError { message: "the input of the child is closed" } }
+    if bytes.len() == 0 { return 0 }
+    if std.os.target() == .Windows { win_write(c.input, bytes)? } else { linux_write(c.input, bytes)? }
+}
+
+/// The child reads the end of its input after what it was sent. Doing it again does nothing.
+pub fn Child.end_input(mut c: Child) needs { ChildSys } {
+    close_pipe(mut c.input)
+}
+
+/// The exit code, or `.None` while it runs. Never waits. It is about the child alone, not about what
+/// it started. A child that `kill` ended gives 137; on Linux, one ended by signal N gives 128 + N. On
+/// Windows the codes of a crash are negative, such as -1073741819 (0xC0000005). It is -1 when Linux
+/// can't tell, because this program ignores SIGCHLD or something else in it collected the child.
+pub fn Child.exit_code(mut c: Child) -> Option<i32> needs { ChildSys } {
+    if c.code is .None {
+        if std.os.target() == .Windows { win_look(mut c) } else { linux_look(mut c) }
+    }
+    c.code
+}
+
+/// Ends the child and everything it started, also when the child itself ended before. It doesn't
+/// wait: `exit_code` has the code a moment later. What was written can still be read.
+pub fn Child.kill(mut c: Child) needs { ChildSys } {
+    if std.os.target() == .Windows { win_kill(c.job) } else { linux_kill(mut c) }
+}
+
+/// Closes the pipes and ends the child and everything it started, if any of it still runs. Nothing is
+/// left of the child afterwards. It takes a few milliseconds, and never more than about a second.
+pub fn Child.close(move c: Child) needs { ChildSys } {
+    close_pipe(mut c.input)
+    if std.os.target() == .Windows { win_end(c.process, c.job) } else { linux_end(mut c) }
+    close_pipe(mut c.output)
+    close_pipe(mut c.errors)
+}
+
+priv fn read_pipe(pipe: u64, mut into: std.bytes.Bytes) -> Read needs { ChildSys } {
+    if pipe == 0 { return .End }
+    if std.os.target() == .Windows { win_read(pipe, mut into) } else { linux_read(pipe, mut into) }
+}
+
+priv fn close_pipe(mut pipe: u64) needs { ChildSys } {
+    if pipe == 0 { return }
+    if std.os.target() == .Windows { win_close(pipe) } else { linux_close(pipe.to_i32()) }
+    pipe = 0
+}
+
+priv fn has_zero(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b == 0 { return true } }
+    false
+}
+
+/// `/x` on Linux; `C:\x` or `\\server\share\x` on Windows, with either slash.
+priv fn is_full_path(path: str) -> bool {
+    let b = std.bytes.of_str(path)
+    if std.os.target() != .Windows { return b.len() > 1 && b[0] == '/' }
+    if b.len() < 4 { return false }
+    let slash = b[2] == '\\' || b[2] == '/'
+    (b[1] == ':' && slash) || (b[0] == '\\' && b[1] == '\\')
+}

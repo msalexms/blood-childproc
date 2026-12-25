@@ -1,0 +1,21 @@
+name: test
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.19
+        run: |
+          file=blood-0.0.19-linux-x86_64.tar.gz
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.19/$file"
+          echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  $file" | sha256sum -c
+          mkdir ~/blood-0.0.19 && tar -xzf "$file" -C ~/blood-0.0.19 && rm "$file"
+          dirname "$(find ~/blood-0.0.19 -name blood -type f | head -1)" >> "$GITHUB_PATH"
+      - run: blood test --slowest 20

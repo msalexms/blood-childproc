@@ -1,0 +1,159 @@
+/// What this library asks of the system.
+namespace childproc
+
+/// The system calls behind `Child`, on Windows and on Linux.
+pub extern service ChildSys {
+    @target(os = "windows")
+    priv fn create_pipe(mut read_pipe: u64, mut write_pipe: u64, attrs: Option<WinPtr>, size: u32) -> i32 = "CreatePipe";
+    @target(os = "windows")
+    priv fn set_handle_information(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    @target(os = "windows")
+    priv fn set_pipe_state(pipe: u64, mut mode: u32, most: Option<WinPtr>, after: Option<WinPtr>) -> i32 = "SetNamedPipeHandleState";
+    @target(os = "windows")
+    priv fn process_heap() -> u64 = "GetProcessHeap";
+    @target(os = "windows")
+    priv fn heap_alloc(heap: u64, flags: u32, bytes: u64) -> Option<WinPtr> = "HeapAlloc";
+    @target(os = "windows")
+    priv fn heap_free(heap: u64, flags: u32, memory: Option<WinPtr>) -> i32 = "HeapFree";
+    @target(os = "windows")
+    priv fn init_attributes(list: Option<WinPtr>, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList";
+    @target(os = "windows")
+    priv fn update_attribute(
+        list: Option<WinPtr>,
+        flags: u32,
+        attribute: u64,
+        @ptr value: [u64],
+        size: u64,
+        previous: Option<WinPtr>,
+        returned: Option<WinPtr>,
+    ) -> i32 = "UpdateProcThreadAttribute";
+    @target(os = "windows")
+    priv fn delete_attributes(list: Option<WinPtr>) = "DeleteProcThreadAttributeList";
+    @target(os = "windows")
+    priv fn create_process_w(
+        @ptr app_name: Option<[u16]>,
+        @ptr mut cmd_line: [u16],
+        proc_attrs: Option<WinPtr>,
+        thread_attrs: Option<WinPtr>,
+        inherit_handles: i32,
+        creation_flags: u32,
+        @ptr env_block: Option<[u16]>,
+        @ptr cur_dir: Option<[u16]>,
+        @ptr startup_info: [u64],
+        mut proc_info: WinProcessInfo,
+    ) -> i32 = "CreateProcessW";
+    @target(os = "windows")
+    priv fn create_job(attrs: Option<WinPtr>, name: Option<WinPtr>) -> u64 = "CreateJobObjectW";
+    @target(os = "windows")
+    priv fn set_job(job: u64, class: u32, @ptr info: [u64], size: u32) -> i32 = "SetInformationJobObject";
+    @target(os = "windows")
+    priv fn assign_to_job(job: u64, process: u64) -> i32 = "AssignProcessToJobObject";
+    @target(os = "windows")
+    priv fn terminate_job(job: u64, exit_code: u32) -> i32 = "TerminateJobObject";
+    @target(os = "windows")
+    priv fn resume_thread(thread: u64) -> u32 = "ResumeThread";
+    @target(os = "windows")
+    priv fn read_file(
+        handle: Option<WinPtr>,
+        @ptr mut buf: [u8],
+        to_read: u32,
+        mut bytes_read: Option<WinU32Out>,
+        overlapped: Option<WinPtr>,
+    ) -> i32 = "ReadFile";
+    @target(os = "windows")
+    priv fn write_file(
+        handle: Option<WinPtr>,
+        @ptr buf: [u8],
+        to_write: u32,
+        mut bytes_written: Option<WinU32Out>,
+        @ptr mut overlapped: Option<[u64]>,
+    ) -> i32 = "WriteFile";
+    @target(os = "windows")
+    priv fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    @target(os = "windows")
+    priv fn terminate_process(process: Option<WinPtr>, exit_code: u32) -> i32 = "TerminateProcess";
+    @target(os = "windows")
+    priv fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject";
+    @target(os = "windows")
+    priv fn exit_code_process(process: u64, mut exit_code: u32) -> i32 = "GetExitCodeProcess";
+    @target(os = "windows")
+    priv fn get_last_error() -> u32 = "GetLastError";
+
+    // On Linux a `sigset_t`, a `siginfo_t` and the two objects of `posix_spawn` go as words.
+    @target(os = "linux")
+    priv fn pipe2(@ptr mut ends: [i32], flags: i32) -> i32 fails { std.os.Errno } = "pipe2";
+    @target(os = "linux")
+    priv fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    @target(os = "linux")
+    priv fn close_fd(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    @target(os = "linux")
+    priv fn read_fd(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    @target(os = "linux")
+    priv fn write_fd(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    @target(os = "linux")
+    priv fn poll(@ptr mut fds: [u64], count: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    @target(os = "linux")
+    priv fn waitid(kind: i32, pid: i32, @ptr mut info: [i32], options: i32) -> i32 fails { std.os.Errno } = "waitid";
+    @target(os = "linux")
+    priv fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    @target(os = "linux")
+    priv fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    @target(os = "linux")
+    priv fn thread_sigmask(how: i32, @ptr set: [u64], @ptr mut old: [u64]) -> i32 = "pthread_sigmask";
+    @target(os = "linux")
+    priv fn sigpending(@ptr mut set: [u64]) -> i32 = "sigpending";
+    @target(os = "linux")
+    priv fn sigtimedwait(@ptr set: [u64], info: u64, @ptr timeout: [u64]) -> i32 = "sigtimedwait";
+    @target(os = "linux")
+    priv fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @target(os = "linux")
+    priv fn bcopy(from: u64, @ptr mut to: [u64], len: u64) = "bcopy";
+    @target(os = "linux")
+    priv fn strchr(@ptr text: [u8], byte: i32) -> u64 = "strchr";
+    @target(os = "linux")
+    priv fn actions_init(@ptr mut actions: [u64]) -> i32 = "posix_spawn_file_actions_init";
+    @target(os = "linux")
+    priv fn actions_dup2(@ptr mut actions: [u64], from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2";
+    @target(os = "linux")
+    priv fn actions_chdir(@ptr mut actions: [u64], @ptr path: [u8]) -> i32 = "posix_spawn_file_actions_addchdir_np";
+    @target(os = "linux")
+    priv fn actions_destroy(@ptr mut actions: [u64]) -> i32 = "posix_spawn_file_actions_destroy";
+    @target(os = "linux")
+    priv fn attrs_init(@ptr mut attrs: [u64]) -> i32 = "posix_spawnattr_init";
+    @target(os = "linux")
+    priv fn attrs_flags(@ptr mut attrs: [u64], flags: i16) -> i32 = "posix_spawnattr_setflags";
+    @target(os = "linux")
+    priv fn attrs_sigmask(@ptr mut attrs: [u64], @ptr set: [u64]) -> i32 = "posix_spawnattr_setsigmask";
+    @target(os = "linux")
+    priv fn attrs_sigdefault(@ptr mut attrs: [u64], @ptr set: [u64]) -> i32 = "posix_spawnattr_setsigdefault";
+    @target(os = "linux")
+    priv fn attrs_destroy(@ptr mut attrs: [u64]) -> i32 = "posix_spawnattr_destroy";
+    @target(os = "linux")
+    priv fn posix_spawn(
+        mut pid: i32,
+        @ptr path: [u8],
+        @ptr actions: [u64],
+        @ptr attrs: [u64],
+        @ptr argv: [u64],
+        envp: u64,
+    ) -> i32 = "posix_spawn";
+}
+
+@derive(Copy)
+@repr(transparent)
+priv struct WinPtr {
+    priv addr: u64
+}
+
+@repr(C)
+priv struct WinU32Out {
+    value: u32
+}
+
+@repr(C)
+priv struct WinProcessInfo {
+    h_process: u64
+    h_thread: u64
+    process_id: u32
+    thread_id: u32
+}
