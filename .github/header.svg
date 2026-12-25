@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" role="img" aria-label="blood-childproc: Child processes with pipes that never make you wait">
+  <defs>
+    <pattern id="grid" width="30" height="30" patternUnits="userSpaceOnUse"><path d="M30 0H0V30" fill="none" stroke="#fff" stroke-opacity=".045"/></pattern>
+    <radialGradient id="glow" cx="1010" cy="150" r="430" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#d3202f" stop-opacity=".34"/><stop offset="1" stop-color="#d3202f" stop-opacity="0"/></radialGradient>
+  </defs>
+  <rect width="1200" height="300" rx="20" fill="#0c0b0d"/>
+  <rect width="1200" height="300" rx="20" fill="url(#grid)"/>
+  <rect width="1200" height="300" rx="20" fill="url(#glow)"/>
+  <rect x="72" y="86" width="34" height="5" rx="2.5" fill="#e5383f"/>
+  <text x="70" y="166" font-family="ui-monospace, 'Cascadia Code', 'SF Mono', Menlo, Consolas, monospace" font-size="64" font-weight="700" fill="#f6f3f3"><tspan fill="#e5383f">blood-</tspan>childproc</text>
+  <text x="72" y="214" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="25" fill="#b9b2b4">Child processes with pipes that never make you wait</text>
+  <g transform="translate(930 70)" fill="none" stroke="#f6f3f3" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+<rect x="52" y="8" width="56" height="44" rx="8"/><rect x="8" y="108" width="56" height="44" rx="8"/><rect x="96" y="108" width="56" height="44" rx="8"/>
+    <path d="M36 108V96a16 16 0 0 1 16-16h28V52"/><path d="M80 80h28a16 16 0 0 1 16 16v12M110 94l14 14 14-14" stroke="#e5383f"/>
+  </g>
+</svg>

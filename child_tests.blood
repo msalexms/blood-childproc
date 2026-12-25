@@ -133,6 +133,27 @@ test "more input than the pipes hold goes in pieces and comes back the same" {
     }
 }
 
+test "a child already waiting in a read larger than the pipe gets what is sent" {
+    if on_windows() {
+        provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+            let c = powershell("$$b = New-Object byte[] 1000000; $$i = [Console]::OpenStandardInput(); $$o = [Console]::OpenStandardOutput(); $$o.WriteByte(33); while (($$n = $$i.Read($$b, 0, $$b.Length)) -gt 0) { $$o.Write($$b, 0, $$n) }", [])?
+            let into = std.bytes.Bytes.new()
+            while c.read(mut into) is .Nothing { nap() }
+            std.sys.Clock.sleep(std.time.millis(200))
+            assert c.write(std.bytes.of_str("small"))? == 5
+            while into.len() < 6 && !(c.read(mut into) is .End) { nap() }
+            std.sys.Clock.sleep(std.time.millis(200))
+            let data = std.bytes.Bytes.new()
+            data.resize(900000, 'a')
+            let sent = c.write(data.view_of())?
+            assert sent > 0
+            c.end_input()
+            assert all_of(mut c).len() == sent
+            c.close()
+        }
+    }
+}
+
 test "a full pipe takes nothing more, and at once" {
     provide { ChildSys, std.sys.SystemEnv, std.sys.Clock.Live } {
         // It never reads.
