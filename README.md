@@ -106,12 +106,13 @@ A `.bat` or `.cmd` as the program is refused, because Windows would run it with 
 
 ## Platforms
 
-Windows 10 or later and Linux, with glibc 2.29 or later or musl 1.1.24 or later. The tests run on Ubuntu with every change, and on Windows 11 before each version.
+Windows 10 or later and Linux, with glibc 2.29 or later or musl 1.1.24 or later. CI runs the tests on Linux; on Windows they have been run on Windows 11.
 
 ## Limits
 
 - On Linux a process that leaves the group of the child, as `setsid` does, isn't ended by `kill` or `close`. On Windows, neither is one that a service starts for the child.
 - On Linux the group of the child is not that of the terminal, so it can't read from a terminal that your program was started in.
+- On Linux a child that has ended stays in the list of processes, as a zombie, until `close`. This keeps its number from being given to another process, which `kill` could then hit.
 - If your program ends without `close`, Windows ends its children and Linux doesn't.
 - On Linux, a program that ignores `SIGCHLD` or waits for any child gets -1 as the exit code, and `kill` does nothing once the child itself has ended.
 - On Windows, a write goes in halves when it doesn't fit whole, so a nearly full pipe costs some twenty short system calls.
@@ -124,8 +125,8 @@ blood test
 
 ## Related
 
-- [blood-winshells](https://github.com/msalexms/blood-winshells): the shells that a Windows PC has.
-- [blood-tunnel](https://github.com/msalexms/blood-tunnel): SSH tunnels that are looked after in a loop.
+- [blood-winshells](https://github.com/msalexms/blood-winshells): the installed shells, with the path and the arguments to start each one.
+- [blood-tunnel](https://github.com/msalexms/blood-tunnel): rules to forward ports by SSH, and the arguments that open them.
 
 ## Licence
 
