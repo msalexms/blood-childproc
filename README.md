@@ -2,7 +2,7 @@
 
 # blood-childproc
 
-[![CI](https://github.com/msalexms/blood-childproc/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-childproc/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-childproc?color=d3202f)](https://github.com/msalexms/blood-childproc/releases) ![Blood 0.0.19](https://img.shields.io/badge/Blood-0.0.19-d3202f) ![Platforms: Windows and Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
+[![CI](https://github.com/msalexms/blood-childproc/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-childproc/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-childproc?color=d3202f)](https://github.com/msalexms/blood-childproc/releases) ![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-d3202f) ![Platforms: Windows and Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
 
 **Child processes with pipes that never make the caller wait.**
 
@@ -20,13 +20,13 @@ For programs with a single loop, such as a GUI: start a program, and in each tur
 
 ## Install
 
-Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with it.
+Requires Blood 0.0.23. With Blood 0.0.19, use [`v0.1.0`](https://github.com/msalexms/blood-childproc/tree/v0.1.0). Blood is pre-alpha, so expect this library to change with it.
 
 In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "childproc", source: .Git { url: "https://github.com/msalexms/blood-childproc", tag: "v0.1.0" }, allow_ffi: true }
+    Dep { name: "childproc", source: .Git { url: "https://github.com/msalexms/blood-childproc", tag: "v0.1.1" }, allow_ffi: true }
 ]
 ```
 

@@ -1,7 +1,7 @@
 /// Child processes with pipes that never make the caller wait, on Windows and Linux.
 Package {
     name: "childproc"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "."
     ffi: Ffi {
         symbols: [
