@@ -11,11 +11,11 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood 0.0.23
+      - name: Install Blood 0.0.26
         run: |
-          file=blood-0.0.23-linux-x86_64.tar.gz
-          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.23/$file"
-          echo "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  $file" | sha256sum -c
-          mkdir ~/blood-0.0.23 && tar -xzf "$file" -C ~/blood-0.0.23 && rm "$file"
-          dirname "$(find ~/blood-0.0.23 -name blood -type f | head -1)" >> "$GITHUB_PATH"
+          file=blood-0.0.26-linux-x86_64.tar.gz
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.26/$file"
+          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $file" | sha256sum -c
+          mkdir ~/blood-0.0.26 && tar -xzf "$file" -C ~/blood-0.0.26 && rm "$file"
+          dirname "$(find ~/blood-0.0.26 -name blood -type f | head -1)" >> "$GITHUB_PATH"
       - run: blood test --slowest 20
